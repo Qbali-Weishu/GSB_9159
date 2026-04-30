@@ -272,19 +272,55 @@ class SQLPreprocessor:
     """SQL预处理器"""
     
     @staticmethod
-    def remove_sql_comments(sql: str) -> str:
+    def remove_sql_comments(sql: str, preserve_separator: bool = True) -> str:
         """
         移除SQL注释
+        
+        重要：用空格代替注释内容，防止关键字粘连
+        例如：GRANT/* comment */ALL → GRANT ALL（而不是 GRANTALL）
+        
+        Args:
+            sql: 原始SQL文本
+            preserve_separator: 是否用空格代替注释（保持关键字分离）
+            
+        Returns:
+            移除注释后的SQL文本
+        """
+        replacement = ' ' if preserve_separator else ''
+        
+        sql = re.sub(r'--.*$', replacement, sql, flags=re.MULTILINE)
+        
+        sql = re.sub(r'/\*[\s\S]*?\*/', replacement, sql)
+        
+        sql = re.sub(r' +', ' ', sql)
+        sql = re.sub(r'^\s+', '', sql, flags=re.MULTILINE)
+        sql = re.sub(r'\s+$', '', sql, flags=re.MULTILINE)
+        
+        return sql.strip()
+    
+    @staticmethod
+    def remove_sql_comments_aggressive(sql: str) -> str:
+        """
+        激进的SQL注释移除 - 多层防御
+        
+        先进行完整的注释移除，同时确保关键字不会粘连
         
         Args:
             sql: 原始SQL文本
             
         Returns:
-            移除注释后的SQL文本
+            彻底移除注释后的SQL文本
         """
-        sql = re.sub(r'--.*$', '', sql, flags=re.MULTILINE)
-        sql = re.sub(r'/\*[\s\S]*?\*/', '', sql)
-        return sql.strip()
+        result = sql
+        
+        result = SQLPreprocessor.remove_sql_comments(result, preserve_separator=True)
+        
+        result = re.sub(r'/\*[^*]*\*+([^/*][^*]*\*+)*/', ' ', result)
+        
+        result = re.sub(r' +', ' ', result)
+        result = result.strip()
+        
+        return result
     
     @staticmethod
     def _is_comment_line(line: str) -> bool:
@@ -389,6 +425,328 @@ class SQLPreprocessor:
         sql = re.sub(r'\s+', ' ', sql)
         sql = sql.strip()
         return sql
+
+
+@dataclass
+class GrantParseResult:
+    """GRANT语句解析结果"""
+    is_grant_statement: bool
+    privileges: List[str]
+    objects: List[str]
+    users: List[str]
+    has_all_privileges: bool
+    has_with_grant_option: bool
+    raw_sql: str
+    clean_sql: str
+
+
+class GrantParser:
+    """
+    独立的GRANT语句解析器
+    
+    专门用于解析GRANT语句，不依赖外部SQL解析库，
+    确保即使在注释穿插、关键字变形等情况下也能正确识别危险权限。
+    
+    多层防御：
+    1. 预处理：彻底移除所有注释
+    2. 关键字检测：多种模式匹配GRANT语句
+    3. 权限提取：精确识别危险权限
+    """
+    
+    DANGEROUS_PRIVILEGES = [
+        "ALL",
+        "ALL PRIVILEGES",
+        "SUPER",
+        "FILE",
+        "PROCESS",
+        "RELOAD",
+        "SHUTDOWN",
+        "CREATE TABLESPACE",
+        "CREATE USER",
+        "REPLICATION CLIENT",
+        "REPLICATION SLAVE",
+        "ALTER",
+        "DROP",
+        "CREATE",
+        "DELETE",
+        "UPDATE",
+        "INSERT",
+        "SELECT",
+    ]
+    
+    GRANT_PATTERNS = [
+        r'^\s*GRANT\s+',
+        r'^\s*GRANT\b',
+    ]
+    
+    ALL_PRIVILEGES_PATTERNS = [
+        r'\bALL\s+PRIVILEGES\b',
+        r'\bALL\b',
+    ]
+    
+    WITH_GRANT_OPTION_PATTERN = r'\bWITH\s+GRANT\s+OPTION\b'
+    
+    @staticmethod
+    def is_grant_statement(sql: str) -> bool:
+        """
+        检测语句是否是GRANT语句
+        
+        Args:
+            sql: SQL语句文本
+            
+        Returns:
+            是否是GRANT语句
+        """
+        clean_sql = SQLPreprocessor.remove_sql_comments_aggressive(sql)
+        clean_sql_upper = clean_sql.upper()
+        
+        for pattern in GrantParser.GRANT_PATTERNS:
+            if re.search(pattern, clean_sql_upper, re.IGNORECASE):
+                return True
+        
+        return False
+    
+    @staticmethod
+    def parse_grant_statement(sql: str) -> GrantParseResult:
+        """
+        解析GRANT语句
+        
+        Args:
+            sql: 原始SQL语句
+            
+        Returns:
+            解析结果
+        """
+        clean_sql = SQLPreprocessor.remove_sql_comments_aggressive(sql)
+        clean_sql_upper = clean_sql.upper()
+        
+        is_grant = GrantParser.is_grant_statement(sql)
+        
+        if not is_grant:
+            return GrantParseResult(
+                is_grant_statement=False,
+                privileges=[],
+                objects=[],
+                users=[],
+                has_all_privileges=False,
+                has_with_grant_option=False,
+                raw_sql=sql,
+                clean_sql=clean_sql,
+            )
+        
+        has_all_privileges = False
+        for pattern in GrantParser.ALL_PRIVILEGES_PATTERNS:
+            if re.search(pattern, clean_sql_upper, re.IGNORECASE):
+                has_all_privileges = True
+                break
+        
+        has_with_grant_option = bool(
+            re.search(
+                GrantParser.WITH_GRANT_OPTION_PATTERN,
+                clean_sql_upper,
+                re.IGNORECASE
+            )
+        )
+        
+        privileges = GrantParser._extract_privileges(clean_sql_upper)
+        objects = GrantParser._extract_objects(clean_sql_upper)
+        users = GrantParser._extract_users(clean_sql_upper)
+        
+        return GrantParseResult(
+            is_grant_statement=True,
+            privileges=privileges,
+            objects=objects,
+            users=users,
+            has_all_privileges=has_all_privileges,
+            has_with_grant_option=has_with_grant_option,
+            raw_sql=sql,
+            clean_sql=clean_sql,
+        )
+    
+    @staticmethod
+    def _extract_privileges(sql_upper: str) -> List[str]:
+        """
+        从GRANT语句中提取权限列表
+        
+        Args:
+            sql_upper: 大写的SQL文本
+            
+        Returns:
+            权限列表
+        """
+        privileges = []
+        
+        grant_match = re.match(
+            r'^\s*GRANT\s+(.+?)\s+ON\s+',
+            sql_upper,
+            re.IGNORECASE | re.DOTALL
+        )
+        
+        if grant_match:
+            priv_part = grant_match.group(1).strip()
+            
+            priv_part = re.sub(r'\s+', ' ', priv_part)
+            
+            priv_list = re.split(r'\s*,\s*', priv_part)
+            
+            for priv in priv_list:
+                priv = priv.strip()
+                if priv:
+                    if ' ' in priv:
+                        if re.match(r'^ALL\s+PRIVILEGES$', priv, re.IGNORECASE):
+                            privileges.append('ALL PRIVILEGES')
+                        else:
+                            privileges.append(priv)
+                    else:
+                        privileges.append(priv)
+        
+        if not privileges:
+            for dp in GrantParser.DANGEROUS_PRIVILEGES:
+                pattern = r'\b' + re.escape(dp) + r'\b'
+                if re.search(pattern, sql_upper):
+                    if dp not in privileges:
+                        privileges.append(dp)
+        
+        return privileges
+    
+    @staticmethod
+    def _extract_objects(sql_upper: str) -> List[str]:
+        """
+        从GRANT语句中提取操作对象
+        
+        Args:
+            sql_upper: 大写的SQL文本
+            
+        Returns:
+            对象列表
+        """
+        objects = []
+        
+        on_match = re.search(
+            r'\bON\s+(.+?)\s+(?:TO|@|IDENTIFIED|WITH|$)',
+            sql_upper,
+            re.IGNORECASE | re.DOTALL
+        )
+        
+        if on_match:
+            obj_part = on_match.group(1).strip()
+            obj_list = re.split(r'\s*,\s*', obj_part)
+            for obj in obj_list:
+                obj = obj.strip()
+                if obj and obj not in objects:
+                    objects.append(obj)
+        
+        if not objects:
+            on_simple = re.search(r'\bON\s+([\w.*]+)', sql_upper, re.IGNORECASE)
+            if on_simple:
+                obj = on_simple.group(1).strip()
+                if obj:
+                    objects.append(obj)
+        
+        return objects
+    
+    @staticmethod
+    def _extract_users(sql_upper: str) -> List[str]:
+        """
+        从GRANT语句中提取目标用户
+        
+        Args:
+            sql_upper: 大写的SQL文本
+            
+        Returns:
+            用户列表
+        """
+        users = []
+        
+        to_match = re.search(
+            r'\bTO\s+(.+?)(?:\s+(?:IDENTIFIED|WITH|REQUIRE|$)|\s*;|$)',
+            sql_upper,
+            re.IGNORECASE | re.DOTALL
+        )
+        
+        if to_match:
+            user_part = to_match.group(1).strip()
+            user_list = re.split(r'\s*,\s*', user_part)
+            for user in user_list:
+                user = user.strip()
+                if user and user not in users:
+                    users.append(user)
+        
+        return users
+    
+    @staticmethod
+    def has_dangerous_grant(
+        sql: str,
+        forbidden_privileges: List[str] = None
+    ) -> Dict[str, Any]:
+        """
+        检测GRANT语句是否包含危险权限
+        
+        Args:
+            sql: SQL语句
+            forbidden_privileges: 禁止的权限列表
+            
+        Returns:
+            检测结果字典
+        """
+        if forbidden_privileges is None:
+            forbidden_privileges = [
+                "ALL",
+                "ALL PRIVILEGES",
+                "SUPER",
+                "FILE",
+                "PROCESS",
+                "RELOAD",
+                "SHUTDOWN",
+                "CREATE TABLESPACE",
+                "CREATE USER",
+                "REPLICATION CLIENT",
+                "REPLICATION SLAVE",
+            ]
+        
+        result = GrantParser.parse_grant_statement(sql)
+        
+        if not result.is_grant_statement:
+            return {
+                "is_dangerous": False,
+                "is_grant": False,
+                "details": {},
+            }
+        
+        dangerous_privileges = []
+        
+        if result.has_all_privileges:
+            dangerous_privileges.append("ALL (ALL PRIVILEGES)")
+        
+        for priv in result.privileges:
+            priv_upper = priv.upper()
+            for forbidden in forbidden_privileges:
+                forbidden_upper = forbidden.upper()
+                if priv_upper == forbidden_upper:
+                    if priv not in dangerous_privileges:
+                        dangerous_privileges.append(priv)
+                elif forbidden_upper == "ALL PRIVILEGES" and priv_upper == "ALL":
+                    if "ALL (ALL PRIVILEGES)" not in dangerous_privileges:
+                        dangerous_privileges.append("ALL (ALL PRIVILEGES)")
+        
+        if result.has_with_grant_option:
+            dangerous_privileges.append("WITH GRANT OPTION")
+        
+        is_dangerous = len(dangerous_privileges) > 0
+        
+        return {
+            "is_dangerous": is_dangerous,
+            "is_grant": True,
+            "dangerous_privileges": dangerous_privileges,
+            "parse_result": result,
+            "details": {
+                "privileges": result.privileges,
+                "objects": result.objects,
+                "users": result.users,
+                "has_all": result.has_all_privileges,
+                "has_grant_option": result.has_with_grant_option,
+            },
+        }
 
 
 class TautologyDetector:
@@ -522,6 +880,9 @@ class SQLSecurityValidator:
         Returns:
             操作类型
         """
+        if GrantParser.is_grant_statement(original_sql):
+            return ActionType.GRANT
+        
         if isinstance(statement, exp.Select):
             return ActionType.SELECT
         elif isinstance(statement, exp.Insert):
@@ -541,10 +902,10 @@ class SQLSecurityValidator:
         elif isinstance(statement, exp.Grant):
             return ActionType.GRANT
         else:
-            sql_upper = original_sql.upper()
-            if sql_upper.startswith("GRANT"):
-                return ActionType.GRANT
-            elif sql_upper.startswith("REVOKE"):
+            clean_sql = SQLPreprocessor.remove_sql_comments_aggressive(original_sql)
+            sql_upper = clean_sql.upper()
+            
+            if sql_upper.startswith("REVOKE"):
                 return ActionType.REVOKE
             elif sql_upper.startswith("COMMENT"):
                 return ActionType.COMMENT
@@ -701,6 +1062,11 @@ class SQLSecurityValidator:
         """
         检查GRANT语句是否包含禁止的权限
         
+        多层防御：
+        1. 使用独立的GrantParser解析GRANT语句
+        2. 不依赖外部SQL解析库的结果
+        3. 即使注释穿插也能正确识别
+        
         Args:
             stmt: SQL语句信息
             
@@ -708,14 +1074,26 @@ class SQLSecurityValidator:
             违规列表
         """
         violations = []
-        if stmt.action == ActionType.GRANT:
-            sql_upper = stmt.original.upper()
-            for priv in self.policy.forbidden_grant_privileges:
-                priv_upper = priv.upper()
-                if f"GRANT {priv_upper}" in sql_upper or f"GRANT {priv_upper}," in sql_upper:
+        
+        grant_result = GrantParser.has_dangerous_grant(
+            stmt.original,
+            forbidden_privileges=self.policy.forbidden_grant_privileges
+        )
+        
+        if grant_result["is_grant"]:
+            if stmt.action != ActionType.GRANT:
+                stmt.action = ActionType.GRANT
+            
+            if grant_result["is_dangerous"]:
+                dangerous_privs = grant_result.get("dangerous_privileges", [])
+                for priv in dangerous_privs:
                     violations.append(
                         f"禁止的GRANT权限: {priv}"
                     )
+                
+                details = grant_result.get("details", {})
+                stmt.objects = details.get("objects", [])
+        
         return violations
     
     def _check_tautology(self, stmt: SQLStatement) -> List[str]:
